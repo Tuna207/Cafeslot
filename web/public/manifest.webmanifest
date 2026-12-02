@@ -1,0 +1,16 @@
+{
+  "name": "CafeSlot — Cà phê học bài Bách – Kinh – Xây",
+  "short_name": "CafeSlot",
+  "description": "Xem trước mật độ chỗ trống quán cà phê học bài theo thời gian thực và đặt giữ bàn kèm đồ uống.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#3E2723",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

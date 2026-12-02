@@ -1,0 +1,4 @@
+log_file,cafe_id,captured_at,guest_devices_median,estimated_guests,occupancy_pct,predicted_status,ground_truth_guests,ground_truth_status,is_correct
+wifi_empty.json,CF01,2026-12-02 08:30:00,18,10.9,21.8,Xanh,11,Xanh,true
+wifi_full.json,CF03,2026-12-02 19:30:00,40,25.8,86,Đỏ,26,Đỏ,true
+wifi_medium.json,CF02,2026-12-02 14:00:00,36,22.5,56.3,Vàng,23,Vàng,true

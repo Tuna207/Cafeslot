@@ -1,0 +1,45 @@
+{
+  "default_device_per_guest": 1.6,
+  "thresholds": {
+    "green_max": 0.4,
+    "yellow_max": 0.75
+  },
+  "cafes": {
+    "CF01": {
+      "name": "The Study Hub - Trần Đại Nghĩa",
+      "max_capacity": 50,
+      "device_per_guest": 1.65,
+      "staff_pin": "1001",
+      "router_ip": "192.168.1.1",
+      "excluded_macs": [
+        "00:11:22:33:44:01",
+        "00:11:22:33:44:02",
+        "00:11:22:33:44:03",
+        "00:11:22:33:44:04"
+      ]
+    },
+    "CF02": {
+      "name": "Kafein Workspace - Tạ Quang Bửu",
+      "max_capacity": 40,
+      "device_per_guest": 1.6,
+      "staff_pin": "1002",
+      "router_ip": "192.168.0.1",
+      "excluded_macs": [
+        "AA:BB:CC:00:00:01",
+        "AA:BB:CC:00:00:02",
+        "AA:BB:CC:00:00:03"
+      ]
+    },
+    "CF03": {
+      "name": "Lặng Coffee - Lê Thanh Nghị",
+      "max_capacity": 30,
+      "device_per_guest": 1.55,
+      "staff_pin": "1003",
+      "router_ip": "192.168.1.1",
+      "excluded_macs": [
+        "BB:CC:DD:00:00:01",
+        "BB:CC:DD:00:00:02"
+      ]
+    }
+  }
+}
