@@ -174,8 +174,7 @@ function doPost(e) {
       if (!check.found) return jsonResponse({ ok: false, error: 'Không tìm thấy quán' });
       if (!check.valid) return jsonResponse({ ok: false, error: 'Sai mã PIN nhân viên' });
       const sheet = ss.getSheetByName('Cafes');
-      sheet.getRange(check.rowIndex, 6).setValue(body.status);       // Column F: status
-      sheet.getRange(check.rowIndex, 7).setValue(body.last_updated); // Column G: last_updated
+      sheet.getRange(check.rowIndex, 6, 1, 2).setValues([[body.status, body.last_updated]]); // Columns F-G: status, last_updated
       return jsonResponse({ ok: true });
     }
 

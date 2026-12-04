@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   Award,
   CheckCircle2,
   Clock,
@@ -7,6 +8,7 @@ import {
   Compass,
   KeyRound,
   List,
+  Loader2,
   Map as MapIcon,
   MapPin,
   Plug,
@@ -24,13 +26,13 @@ import {
   fetchDatabase,
   fetchStaffBookings,
   fetchStudentPoints,
+  loadCachedDatabase,
   updateBookingStatus,
   updateCafeStatus,
-  verifyStaffPin,
 } from './api.ts';
 import { CafeDetailModal } from './components/CafeDetailModal.tsx';
 import { CafeMap } from './components/CafeMap.tsx';
-import { filterCafes } from './logic.ts';
+import { filterCafes, formatNowTimestamp } from './logic.ts';
 import type { Booking, Cafe, CafeFilters, CafeStatus, DatabaseState } from './types.ts';
 
 type TabKey = 'explore' | 'history' | 'staff';
@@ -50,8 +52,9 @@ const VOUCHERS = [
 export default function App() {
   const [tab, setTab] = useState<TabKey>('explore');
   const [viewMode, setViewMode] = useState<'list' | 'map'>('list');
-  const [db, setDb] = useState<DatabaseState | null>(null);
+  const [db, setDb] = useState<DatabaseState | null>(() => loadCachedDatabase());
   const [loading, setLoading] = useState(true);
+  const statusSeqRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [selectedCafeId, setSelectedCafeId] = useState<string | null>(null);
 
@@ -81,8 +84,11 @@ export default function App() {
   const [staffPinInput, setStaffPinInput] = useState('');
   const [unlockedCafeId, setUnlockedCafeId] = useState<string | null>(null);
   const [staffBookings, setStaffBookings] = useState<Booking[]>([]);
-  const [staffMessage, setStaffMessage] = useState<string | null>(null);
-  const [staffBusy, setStaffBusy] = useState(false);
+  const [staffMessage, setStaffMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [staffUnlocking, setStaffUnlocking] = useState(false);
+  const [staffRefreshing, setStaffRefreshing] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState<CafeStatus | null>(null);
+  const [updatingBookingIds, setUpdatingBookingIds] = useState<Record<string, boolean>>({});
 
   function saveStudentEmail(email: string) {
     const clean = email.trim().toLowerCase();
@@ -101,6 +107,14 @@ export default function App() {
     try {
       const data = await fetchDatabase();
       setDb(data);
+      if (unlockedCafeId && staffPinInput.trim()) {
+        try {
+          const list = await fetchStaffBookings(data, unlockedCafeId, staffPinInput.trim());
+          setStaffBookings(list);
+        } catch {
+          // Keep existing staff bookings if background refresh fails.
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể tải dữ liệu.');
     } finally {
@@ -112,13 +126,14 @@ export default function App() {
     void loadData();
   }, []);
 
+  const checkIns = db?.checkIns;
   useEffect(() => {
-    if (!db || !studentEmail) {
+    if (!checkIns || !studentEmail) {
       setTotalPoints(0);
       return;
     }
     let cancelled = false;
-    void fetchStudentPoints(db, studentEmail)
+    void fetchStudentPoints(checkIns, studentEmail)
       .then((pts) => {
         if (!cancelled) setTotalPoints(pts);
       })
@@ -128,7 +143,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [db, studentEmail]);
+  }, [checkIns, studentEmail]);
 
   const filteredCafes = useMemo(
     () => (db ? filterCafes(db.cafes, filters) : []),
@@ -145,55 +160,154 @@ export default function App() {
     [db, unlockedCafeId],
   );
 
-  async function handleUnlockStaff() {
-    if (!db) return;
-    setStaffBusy(true);
-    setStaffMessage(null);
+  async function handleUnlockStaff(e?: FormEvent) {
+    e?.preventDefault();
+    if (!db || staffUnlocking) return;
     const pin = staffPinInput.trim();
-    const ok = await verifyStaffPin(db, staffCafeId, pin);
-    if (ok) {
-      try {
-        const list = await fetchStaffBookings(db, staffCafeId, pin);
-        setStaffBookings(list);
-        setUnlockedCafeId(staffCafeId);
-      } catch (err) {
-        setStaffMessage(err instanceof Error ? err.message : 'Không thể tải danh sách đơn.');
-      }
-    } else {
-      setStaffMessage('Sai mã PIN 4 số của quán.');
+    if (!pin) {
+      setStaffMessage({ type: 'err', text: 'Vui lòng nhập mã PIN 4 số của quán.' });
+      return;
     }
-    setStaffBusy(false);
+    setStaffUnlocking(true);
+    setStaffMessage(null);
+    try {
+      // Single round-trip: getStaffBookings validates staff_pin and returns bookings together.
+      const list = await fetchStaffBookings(db, staffCafeId, pin);
+      setStaffBookings(list);
+      setUnlockedCafeId(staffCafeId);
+    } catch (err) {
+      setStaffMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Sai mã PIN 4 số của quán.',
+      });
+    } finally {
+      setStaffUnlocking(false);
+    }
+  }
+
+  async function handleRefreshStaffBookings() {
+    if (!db || !unlockedCafeId || staffRefreshing) return;
+    setStaffRefreshing(true);
+    setStaffMessage(null);
+    try {
+      const list = await fetchStaffBookings(db, unlockedCafeId, staffPinInput.trim());
+      setStaffBookings(list);
+    } catch (err) {
+      setStaffMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Không thể làm mới danh sách đơn.',
+      });
+    } finally {
+      setStaffRefreshing(false);
+    }
   }
 
   async function handleOneTapStatus(status: CafeStatus) {
     if (!db || !unlockedCafe) return;
-    setStaffBusy(true);
+    if (unlockedCafe.status === status) return;
+
+    const seq = ++statusSeqRef.current;
+    const prevStatus = unlockedCafe.status;
+    const prevUpdated = unlockedCafe.last_updated;
+    const cafeId = unlockedCafe.cafe_id;
+    const cafeName = unlockedCafe.name;
+    const nextUpdated = formatNowTimestamp();
+
+    // Non-blocking Optimistic UI (latest-wins): buttons stay immediately clickable.
+    setUpdatingStatus(status);
     setStaffMessage(null);
+    setDb((prev) =>
+      prev
+        ? {
+            ...prev,
+            cafes: prev.cafes.map((c) =>
+              c.cafe_id === cafeId ? { ...c, status, last_updated: nextUpdated } : c,
+            ),
+          }
+        : prev,
+    );
+
     try {
-      const next = await updateCafeStatus(db, unlockedCafe.cafe_id, status, staffPinInput.trim());
-      setDb(next);
-      setStaffMessage(`Đã cập nhật ${unlockedCafe.name} sang trạng thái "${status}".`);
+      await updateCafeStatus(db, cafeId, status, staffPinInput.trim(), nextUpdated);
+      if (statusSeqRef.current === seq) {
+        setStaffMessage({ type: 'ok', text: `Đã cập nhật ${cafeName} sang trạng thái "${status}".` });
+      }
     } catch (err) {
-      setStaffMessage(err instanceof Error ? err.message : 'Cập nhật thất bại.');
+      // Only rollback if no newer click superseded this request.
+      if (statusSeqRef.current === seq) {
+        setDb((prev) =>
+          prev
+            ? {
+                ...prev,
+                cafes: prev.cafes.map((c) =>
+                  c.cafe_id === cafeId ? { ...c, status: prevStatus, last_updated: prevUpdated } : c,
+                ),
+              }
+            : prev,
+        );
+        setStaffMessage({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Cập nhật trạng thái thất bại.',
+        });
+      }
     } finally {
-      setStaffBusy(false);
+      if (statusSeqRef.current === seq) {
+        setUpdatingStatus(null);
+      }
     }
   }
 
   async function handleConfirmBooking(bookingId: string, nextStatus: 'Đã giữ bàn' | 'Hoàn thành') {
-    if (!db || !unlockedCafeId) return;
-    setStaffBusy(true);
+    if (!db || !unlockedCafeId || updatingBookingIds[bookingId]) return;
+    const prevBooking = staffBookings.find((b) => b.booking_id === bookingId);
+    if (!prevBooking) return;
+    const prevStatus = prevBooking.booking_status;
+
+    // Optimistic UI update scoped to this booking only (other buttons stay interactive).
+    setUpdatingBookingIds((prev) => ({ ...prev, [bookingId]: true }));
+    setStaffMessage(null);
+    setStaffBookings((prev) =>
+      prev.map((b) => (b.booking_id === bookingId ? { ...b, booking_status: nextStatus } : b)),
+    );
+    setDb((prev) =>
+      prev
+        ? {
+            ...prev,
+            bookings: prev.bookings.map((b) =>
+              b.booking_id === bookingId ? { ...b, booking_status: nextStatus } : b,
+            ),
+          }
+        : prev,
+    );
+
     try {
-      const pin = staffPinInput.trim();
-      const next = await updateBookingStatus(db, bookingId, nextStatus, pin);
-      setDb(next);
-      const updatedList = await fetchStaffBookings(next, unlockedCafeId, pin);
-      setStaffBookings(updatedList);
-      setStaffMessage(`Đơn ${bookingId} đã chuyển sang "${nextStatus}".`);
+      await updateBookingStatus(db, bookingId, nextStatus, staffPinInput.trim());
+      setStaffMessage({ type: 'ok', text: `Đơn ${bookingId} đã chuyển sang "${nextStatus}".` });
     } catch (err) {
-      setStaffMessage(err instanceof Error ? err.message : 'Không thể cập nhật đơn.');
+      // Rollback this booking on failure.
+      setStaffBookings((prev) =>
+        prev.map((b) => (b.booking_id === bookingId ? { ...b, booking_status: prevStatus } : b)),
+      );
+      setDb((prev) =>
+        prev
+          ? {
+              ...prev,
+              bookings: prev.bookings.map((b) =>
+                b.booking_id === bookingId ? { ...b, booking_status: prevStatus } : b,
+              ),
+            }
+          : prev,
+      );
+      setStaffMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Không thể cập nhật đơn.',
+      });
     } finally {
-      setStaffBusy(false);
+      setUpdatingBookingIds((prev) => {
+        const copy = { ...prev };
+        delete copy[bookingId];
+        return copy;
+      });
     }
   }
 
@@ -518,13 +632,14 @@ export default function App() {
                   Chọn quán đối tác và nhập mã PIN 4 số để mở Bảng điều khiển 1 chạm.
                 </p>
 
-                <div className="mt-4 space-y-3.5">
+                <form onSubmit={(e) => void handleUnlockStaff(e)} className="mt-4 space-y-3.5">
                   <label className="block text-xs font-semibold text-[#4E342E]">
                     Chọn quán
                     <select
                       value={staffCafeId}
                       onChange={(e) => setStaffCafeId(e.target.value)}
-                      className="mt-1 w-full min-h-11 rounded-xl border border-[#D7CCC8] bg-white px-3 text-sm text-[#1F1A17]"
+                      disabled={staffUnlocking}
+                      className="mt-1 w-full min-h-11 rounded-xl border border-[#D7CCC8] bg-white px-3 text-sm text-[#1F1A17] disabled:opacity-60"
                     >
                       {db.cafes.map((c) => (
                         <option key={c.cafe_id} value={c.cafe_id}>
@@ -543,22 +658,24 @@ export default function App() {
                       placeholder="Nhập mã PIN..."
                       value={staffPinInput}
                       onChange={(e) => setStaffPinInput(e.target.value)}
-                      className="mt-1 w-full min-h-11 rounded-xl border border-[#D7CCC8] px-3 text-sm text-[#1F1A17]"
+                      disabled={staffUnlocking}
+                      className="mt-1 w-full min-h-11 rounded-xl border border-[#D7CCC8] px-3 text-sm text-[#1F1A17] disabled:opacity-60"
                     />
                   </label>
 
                   {staffMessage && (
-                    <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{staffMessage}</p>
+                    <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{staffMessage.text}</p>
                   )}
 
                   <button
-                    type="button"
-                    onClick={handleUnlockStaff}
-                    className="w-full min-h-11 rounded-xl bg-[#3E2723] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5D4037] cursor-pointer"
+                    type="submit"
+                    disabled={staffUnlocking}
+                    className="flex w-full min-h-11 items-center justify-center gap-2 rounded-xl bg-[#3E2723] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#5D4037] disabled:opacity-70 cursor-pointer"
                   >
-                    Vào bảng điều khiển 1 chạm
+                    {staffUnlocking && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {staffUnlocking ? 'Đang xác thực...' : 'Vào bảng điều khiển 1 chạm'}
                   </button>
-                </div>
+                </form>
               </div>
             ) : (
               <>
@@ -587,16 +704,25 @@ export default function App() {
                   </div>
 
                   {staffMessage && (
-                    <div className="mt-4 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-900">
-                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-                      <span>{staffMessage}</span>
+                    <div
+                      className={`mt-4 flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-sm ${
+                        staffMessage.type === 'ok'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                          : 'border-red-200 bg-red-50 text-red-800'
+                      }`}
+                    >
+                      {staffMessage.type === 'ok' ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                      ) : (
+                        <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+                      )}
+                      <span>{staffMessage.text}</span>
                     </div>
                   )}
 
                   <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <button
                       type="button"
-                      disabled={staffBusy}
                       onClick={() => void handleOneTapStatus('Xanh')}
                       className={`min-h-24 rounded-2xl border-2 p-4 text-left transition cursor-pointer ${
                         unlockedCafe.status === 'Xanh'
@@ -604,13 +730,17 @@ export default function App() {
                           : 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
                       }`}
                     >
-                      <div className="text-base font-bold">RỘNG RÃI</div>
-                      <div className="mt-1 text-xs opacity-90">&lt; 40% chỗ ngồi</div>
+                      <div className="flex items-center justify-between text-base font-bold">
+                        <span>RỘNG RÃI</span>
+                        {updatingStatus === 'Xanh' && <Loader2 className="h-4 w-4 animate-spin" />}
+                      </div>
+                      <div className="mt-1 text-xs opacity-90">
+                        {updatingStatus === 'Xanh' ? 'Đang đồng bộ...' : '< 40% chỗ ngồi'}
+                      </div>
                     </button>
 
                     <button
                       type="button"
-                      disabled={staffBusy}
                       onClick={() => void handleOneTapStatus('Vàng')}
                       className={`min-h-24 rounded-2xl border-2 p-4 text-left transition cursor-pointer ${
                         unlockedCafe.status === 'Vàng'
@@ -618,13 +748,17 @@ export default function App() {
                           : 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
                       }`}
                     >
-                      <div className="text-base font-bold">SẮP ĐẦY</div>
-                      <div className="mt-1 text-xs opacity-90">40% – 75% chỗ ngồi</div>
+                      <div className="flex items-center justify-between text-base font-bold">
+                        <span>SẮP ĐẦY</span>
+                        {updatingStatus === 'Vàng' && <Loader2 className="h-4 w-4 animate-spin" />}
+                      </div>
+                      <div className="mt-1 text-xs opacity-90">
+                        {updatingStatus === 'Vàng' ? 'Đang đồng bộ...' : '40% – 75% chỗ ngồi'}
+                      </div>
                     </button>
 
                     <button
                       type="button"
-                      disabled={staffBusy}
                       onClick={() => void handleOneTapStatus('Đỏ')}
                       className={`min-h-24 rounded-2xl border-2 p-4 text-left transition cursor-pointer ${
                         unlockedCafe.status === 'Đỏ'
@@ -632,62 +766,84 @@ export default function App() {
                           : 'border-red-200 bg-red-50 text-red-900 hover:bg-red-100'
                       }`}
                     >
-                      <div className="text-base font-bold">HẾT CHỖ</div>
-                      <div className="mt-1 text-xs opacity-90">&gt; 75% chỗ ngồi</div>
+                      <div className="flex items-center justify-between text-base font-bold">
+                        <span>HẾT CHỖ</span>
+                        {updatingStatus === 'Đỏ' && <Loader2 className="h-4 w-4 animate-spin" />}
+                      </div>
+                      <div className="mt-1 text-xs opacity-90">
+                        {updatingStatus === 'Đỏ' ? 'Đang đồng bộ...' : '> 75% chỗ ngồi'}
+                      </div>
                     </button>
                   </div>
                 </div>
 
                 <div className="rounded-2xl border border-[#E8DFD5] bg-white p-6 shadow-xs">
-                  <h3 className="text-base font-bold text-[#1F1A17]">Đơn đặt giữ bàn tại quán</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-base font-bold text-[#1F1A17]">Đơn đặt giữ bàn tại quán</h3>
+                    <button
+                      type="button"
+                      disabled={staffRefreshing}
+                      onClick={() => void handleRefreshStaffBookings()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#D7CCC8] px-3 py-1.5 text-xs font-semibold text-[#5D4037] transition hover:bg-[#FAF7F2] disabled:opacity-60 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${staffRefreshing ? 'animate-spin' : ''}`} />
+                      {staffRefreshing ? 'Đang tải...' : 'Làm mới đơn'}
+                    </button>
+                  </div>
                   <div className="mt-3 divide-y divide-[#F3ECE4]">
                     {staffBookings.length === 0 ? (
                       <p className="py-4 text-sm text-[#6B5B51]">Chưa có đơn đặt giữ bàn nào cho quán này.</p>
                     ) : (
-                      staffBookings.map((b) => (
-                        <div key={b.booking_id} className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs font-bold text-[#3E2723]">{b.booking_id}</span>
-                              <span className="text-sm font-semibold">{b.user_name}</span>
-                              <span className="text-xs text-[#6B5B51]">({b.user_phone})</span>
-                            </div>
-                            <p className="mt-0.5 text-xs text-[#6B5B51]">
-                              {b.guests_count} người • {b.arrival_time} • {b.drink_order}
-                            </p>
-                            {b.payment_proof && (
-                              <p className="mt-0.5 text-[11px] text-[#8D6E63]">
-                                Mã GD / CK: {b.payment_proof}
+                      staffBookings.map((b) => {
+                        const isBookingBusy = Boolean(updatingBookingIds[b.booking_id]);
+                        return (
+                          <div key={b.booking_id} className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs font-bold text-[#3E2723]">{b.booking_id}</span>
+                                <span className="text-sm font-semibold">{b.user_name}</span>
+                                <span className="text-xs text-[#6B5B51]">({b.user_phone})</span>
+                              </div>
+                              <p className="mt-0.5 text-xs text-[#6B5B51]">
+                                {b.guests_count} người • {b.arrival_time} • {b.drink_order}
                               </p>
-                            )}
+                              {b.payment_proof && (
+                                <p className="mt-0.5 text-[11px] text-[#8D6E63]">
+                                  Mã GD / CK: {b.payment_proof}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {b.booking_status === 'Chờ xác nhận' ? (
+                                <button
+                                  type="button"
+                                  disabled={isBookingBusy}
+                                  onClick={() => void handleConfirmBooking(b.booking_id, 'Đã giữ bàn')}
+                                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-70 cursor-pointer"
+                                >
+                                  {isBookingBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                  {isBookingBusy ? 'Đang lưu...' : 'Xác nhận giữ bàn'}
+                                </button>
+                              ) : b.booking_status === 'Đã giữ bàn' ? (
+                                <button
+                                  type="button"
+                                  disabled={isBookingBusy}
+                                  onClick={() => void handleConfirmBooking(b.booking_id, 'Hoàn thành')}
+                                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-[#D7CCC8] bg-white px-3.5 py-2 text-xs font-semibold text-[#3E2723] hover:bg-[#FAF7F2] disabled:opacity-70 cursor-pointer"
+                                >
+                                  {isBookingBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                  {isBookingBusy ? 'Đang lưu...' : 'Đánh dấu hoàn thành'}
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FAF7F2] px-3 py-1 text-xs font-semibold text-[#6B5B51]">
+                                  {isBookingBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                                  {b.booking_status}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2">
-                            {b.booking_status === 'Chờ xác nhận' ? (
-                              <button
-                                type="button"
-                                disabled={staffBusy}
-                                onClick={() => void handleConfirmBooking(b.booking_id, 'Đã giữ bàn')}
-                                className="min-h-10 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 cursor-pointer"
-                              >
-                                Xác nhận giữ bàn
-                              </button>
-                            ) : b.booking_status === 'Đã giữ bàn' ? (
-                              <button
-                                type="button"
-                                disabled={staffBusy}
-                                onClick={() => void handleConfirmBooking(b.booking_id, 'Hoàn thành')}
-                                className="min-h-10 rounded-xl border border-[#D7CCC8] bg-white px-3.5 py-2 text-xs font-semibold text-[#3E2723] hover:bg-[#FAF7F2] cursor-pointer"
-                              >
-                                Đánh dấu hoàn thành
-                              </button>
-                            ) : (
-                              <span className="rounded-full bg-[#FAF7F2] px-3 py-1 text-xs font-semibold text-[#6B5B51]">
-                                {b.booking_status}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>

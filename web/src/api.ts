@@ -8,6 +8,7 @@ import type { Booking, BookingStatus, CafeStatus, CheckIn, DatabaseState } from 
 
 const APPS_SCRIPT_URL = (import.meta.env.VITE_APPS_SCRIPT_URL || '').trim();
 const STORAGE_KEY = 'cafeslot_local_db_v1';
+const LIVE_CACHE_KEY = 'cafeslot_live_cache_v1';
 
 export const IS_LIVE_SHEETS = Boolean(APPS_SCRIPT_URL);
 
@@ -187,7 +188,7 @@ async function postAppsScript<T = Record<string, unknown>>(
 }
 
 export async function fetchStudentPoints(
-  current: DatabaseState,
+  checkIns: CheckIn[],
   userEmail: string,
 ): Promise<number> {
   const email = userEmail.trim().toLowerCase();
@@ -199,7 +200,7 @@ export async function fetchStudentPoints(
     });
     return Number(res.total_points) || 0;
   }
-  return computeUserPoints(current.checkIns, email);
+  return computeUserPoints(checkIns, email);
 }
 
 export async function fetchStaffBookings(
@@ -207,22 +208,52 @@ export async function fetchStaffBookings(
   cafe_id: string,
   staff_pin: string,
 ): Promise<Booking[]> {
+  const pin = staff_pin.trim();
   if (IS_LIVE_SHEETS) {
     const res = await postAppsScript<{ bookings?: Booking[] }>({
       action: 'getStaffBookings',
       cafe_id,
-      staff_pin,
+      staff_pin: pin,
     });
     return res.bookings ?? [];
   }
+  const cafe = current.cafes.find((c) => c.cafe_id === cafe_id);
+  if (!cafe || String(cafe.staff_pin) !== pin) {
+    throw new Error('Sai mã PIN 4 số của quán.');
+  }
   return current.bookings.filter((b) => b.cafe_id === cafe_id);
+}
+
+export function loadCachedDatabase(): DatabaseState | null {
+  if (!IS_LIVE_SHEETS) return loadLocal();
+  try {
+    const raw = localStorage.getItem(LIVE_CACHE_KEY);
+    if (raw) return JSON.parse(raw) as DatabaseState;
+  } catch {
+    // Ignore corrupted cache.
+  }
+  return null;
+}
+
+export function saveCachedDatabase(state: DatabaseState): void {
+  if (!IS_LIVE_SHEETS) {
+    saveLocal(state);
+    return;
+  }
+  try {
+    localStorage.setItem(LIVE_CACHE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors in private browsing.
+  }
 }
 
 export async function fetchDatabase(): Promise<DatabaseState> {
   if (!IS_LIVE_SHEETS) return loadLocal();
   const res = await fetch(APPS_SCRIPT_URL);
   if (!res.ok) throw new Error(`Không thể tải dữ liệu (HTTP ${res.status})`);
-  return (await res.json()) as DatabaseState;
+  const data = (await res.json()) as DatabaseState;
+  saveCachedDatabase(data);
+  return data;
 }
 
 export async function createBooking(
@@ -291,16 +322,17 @@ export async function updateCafeStatus(
   cafe_id: string,
   status: CafeStatus,
   staff_pin: string,
+  last_updated = formatNowTimestamp(),
 ): Promise<DatabaseState> {
-  const last_updated = formatNowTimestamp();
-  if (IS_LIVE_SHEETS) {
-    await postAppsScript({ action: 'updateCafeStatus', cafe_id, status, last_updated, staff_pin });
-    return fetchDatabase();
-  }
-  const next = {
+  const next: DatabaseState = {
     ...current,
     cafes: current.cafes.map((c) => (c.cafe_id === cafe_id ? { ...c, status, last_updated } : c)),
   };
+  if (IS_LIVE_SHEETS) {
+    await postAppsScript({ action: 'updateCafeStatus', cafe_id, status, last_updated, staff_pin });
+    saveCachedDatabase(next);
+    return next;
+  }
   saveLocal(next);
   return next;
 }
@@ -311,14 +343,15 @@ export async function updateBookingStatus(
   booking_status: BookingStatus,
   staff_pin: string,
 ): Promise<DatabaseState> {
-  if (IS_LIVE_SHEETS) {
-    await postAppsScript({ action: 'updateBookingStatus', booking_id, booking_status, staff_pin });
-    return fetchDatabase();
-  }
-  const next = {
+  const next: DatabaseState = {
     ...current,
     bookings: current.bookings.map((b) => (b.booking_id === booking_id ? { ...b, booking_status } : b)),
   };
+  if (IS_LIVE_SHEETS) {
+    await postAppsScript({ action: 'updateBookingStatus', booking_id, booking_status, staff_pin });
+    saveCachedDatabase(next);
+    return next;
+  }
   saveLocal(next);
   return next;
 }
